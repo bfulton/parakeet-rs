@@ -179,6 +179,22 @@ impl ParakeetEOU {
     /// - Slices last (pre_encode_cache + new_frames) for encoder input
     /// - pre_encode_cache=9 frames, new_frames=~16, total=~25 frames to encoder
     pub fn transcribe(&mut self, chunk: &[f32], reset_on_eou: bool) -> Result<String> {
+        let (text, eou) = self.decode_chunk(chunk, reset_on_eou)?;
+        Ok(if eou && reset_on_eou {
+            text + " [EOU]"
+        } else {
+            text
+        })
+    }
+
+    /// `transcribe(chunk, false)` that also returns whether the model predicted
+    /// EOU in this chunk. The decoder does not consume the EOU, so the flag is set
+    /// again on each following chunk in which the model predicts it.
+    pub fn transcribe_with_eou(&mut self, chunk: &[f32]) -> Result<(String, bool)> {
+        self.decode_chunk(chunk, false)
+    }
+
+    fn decode_chunk(&mut self, chunk: &[f32], reset_on_eou: bool) -> Result<(String, bool)> {
         // Add new chunk to rolling buffer
         self.audio_buffer.extend(chunk.iter().copied());
 
@@ -190,7 +206,7 @@ impl ParakeetEOU {
         // Wait until buffer has minimum samples (at least 1 second for stable features)
         const MIN_BUFFER_SAMPLES: usize = SAMPLE_RATE; // 1 second
         if self.audio_buffer.len() < MIN_BUFFER_SAMPLES {
-            return Ok(String::new());
+            return Ok((String::new(), false));
         }
 
         // Extract features from FULL buffer (provides context for feature extraction)
@@ -221,13 +237,14 @@ impl ParakeetEOU {
 
         let total_frames = encoder_out.shape()[2];
         if total_frames == 0 {
-            return Ok(String::new());
+            return Ok((String::new(), false));
         }
 
         // Process all output frames (typically 1 frame per chunk)
         let new_frames = encoder_out;
 
         let mut text_output = String::new();
+        let mut eou = false;
 
         // Hold the lock once across the decoder loop to avoid per-step acquire/release.
         let mut model = self
@@ -258,10 +275,11 @@ impl ParakeetEOU {
                 }
 
                 if max_idx == self.eou_id {
+                    eou = true;
                     if reset_on_eou {
                         drop(model);
                         self.reset_states();
-                        return Ok(text_output + " [EOU]");
+                        return Ok((text_output, true));
                     }
                     break;
                 }
@@ -288,7 +306,7 @@ impl ParakeetEOU {
                 syms_added += 1;
             }
         }
-        Ok(text_output)
+        Ok((text_output, eou))
     }
 
     fn reset_states(&mut self) {
